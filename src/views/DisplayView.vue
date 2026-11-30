@@ -6,6 +6,7 @@ import { validateExerciseMediaUrl } from '../utils/videoUrl'
 
 const route = useRoute()
 const workout = ref(null)
+const loadError = ref(null)
 const isFullscreen = ref(false)
 
 const getFullscreenElement = () =>
@@ -153,11 +154,23 @@ const tvVars = computed(() => {
   }
 })
 
-onMounted(async () => {
+const loadWorkout = async () => {
+  loadError.value = null
+
+  try {
+    const raw = await apiFetch(`/workouts/${route.params.id}/display`, { auth: false })
+    workout.value = unwrapWorkoutResponse(raw) ?? raw
+  } catch (error) {
+    console.error('[display]', error?.message)
+    const message = error?.name === 'ApiError' ? error.message : ''
+    loadError.value = message || 'No se pudo cargar el entrenamiento.'
+  }
+}
+
+onMounted(() => {
   attachFullscreenSync()
   syncFullscreenState()
-  const raw = await apiFetch(`/workouts/${route.params.id}/display`, { auth: false })
-  workout.value = unwrapWorkoutResponse(raw) ?? raw
+  loadWorkout()
 })
 
 onUnmounted(() => {
@@ -169,7 +182,18 @@ onUnmounted(() => {
 <template>
   <div class="h-screen w-screen overflow-hidden bg-black text-white" :style="tvVars">
 
-    <div v-if="!workout" class="h-full flex items-center justify-center text-white/50">
+    <div v-if="loadError" class="h-full flex flex-col items-center justify-center gap-4 px-6 text-center">
+      <p class="max-w-xl text-sm text-white/70">{{ loadError }}</p>
+      <button
+        type="button"
+        class="rounded-md border border-white/15 bg-white/5 px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-white/80 transition hover:bg-white/10 focus:outline-none focus:ring-2 focus:ring-lime-400/40"
+        @click="loadWorkout"
+      >
+        Reintentar
+      </button>
+    </div>
+
+    <div v-else-if="!workout" class="h-full flex items-center justify-center text-white/50">
       Cargando...
     </div>
 
