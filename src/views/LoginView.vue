@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useRoute } from 'vue-router'
 import { apiFetch } from '../services/api'
+import { clearToken, setToken } from '../services/session'
 import UiToast from '../components/ui/UiToast.vue'
 import { useToast } from '../composables/useToast'
 
@@ -28,6 +29,7 @@ const login = async () => {
   try {
     const data = await apiFetch('/login', {
       method: 'POST',
+      auth: false,
       body: {
         email: normalizedEmail,
         password: password.value,
@@ -36,14 +38,25 @@ const login = async () => {
 
     const token = data?.token || data?.access_token
     if (!token) throw new Error('Login OK pero falta token en la respuesta')
-    localStorage.setItem('token', token)
+    setToken(token)
 
     const redirect = typeof route.query?.redirect === 'string' ? route.query.redirect : null
     router.push(redirect || '/workouts')
 
   } catch (error) {
     console.error('[login]', error?.message)
-    showToast('error', 'Error de login', error?.message || 'No se pudo iniciar sesión.')
+
+    if (error?.status === 401) {
+      // /login se llama sin token: no se notifica al router, solo se limpia el estado local.
+      clearToken()
+      showToast('error', 'Error de login', 'Correo o contraseña incorrectos.')
+      return
+    }
+
+    const message = error?.status === 422
+      ? 'Revisa los datos introducidos.'
+      : (error?.message || 'No se pudo iniciar sesión.')
+    showToast('error', 'Error de login', message)
   }
 }
 </script>

@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
 import MainLayout from '../layouts/MainLayout.vue'
+import { getToken, onUnauthorized } from '../services/session'
 
 const routes = [
   {
@@ -68,8 +69,7 @@ const router = createRouter({
 router.beforeEach((to) => {
   const isPublic = to.matched.some((r) => r.meta?.public)
   const requiresAuth = to.matched.some((r) => r.meta?.requiresAuth)
-  const token = localStorage.getItem('token')
-  const isAuthed = Boolean(token)
+  const isAuthed = Boolean(getToken())
 
   if (requiresAuth && !isAuthed) {
     return { name: 'login', query: { redirect: to.fullPath } }
@@ -83,6 +83,13 @@ router.beforeEach((to) => {
     // Safety net: if a future route forgets meta, require auth by default.
     if (!isAuthed) return { name: 'login', query: { redirect: to.fullPath } }
   }
+})
+
+onUnauthorized(() => {
+  const current = router.currentRoute.value
+  if (current.name === 'login') return
+
+  router.replace({ name: 'login', query: { redirect: current.fullPath } })
 })
 
 export default router

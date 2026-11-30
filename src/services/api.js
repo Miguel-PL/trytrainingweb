@@ -1,31 +1,135 @@
+import { getToken, notifyUnauthorized } from './session'
+
 const API_URL = (import.meta?.env?.VITE_API_URL || '/api').replace(/\/$/, '')
 
-export const apiFetch = async (endpoint, options = {}) => {
-  const token = localStorage.getItem('token')
+const MAX_MESSAGE_LENGTH = 180
+const MAX_VALIDATION_FIELDS = 20
+const TECHNICAL_PATTERN =
+  /(sqlstate|illuminate|stack\s*trace|exception|\.php\b|vendor\/|laravel|fatal\s*error|warning:|traceback|internal\s*server\s*error|syntax\s*error|#\d+\s+\/|method\s+is\s+not\s+supported|supported\s+methods|upload_max_filesize|post_max_size|php\.ini|ini_get|UPLOAD_ERR)/i
+const HTML_PATTERN = /<[^>]*>|&[a-z]+;|&#\d+;|<!doctype|<\?xml/i
 
-  const response = await fetch(`${API_URL}${endpoint}`, {
-    method: options.method || 'GET',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...options.headers
-    },
-    body: options.body ? JSON.stringify(options.body) : undefined
-  })
+export class ApiError extends Error {
+  constructor({ status = null, publicMessage = 'No se pudo completar la solicitud.', validationErrors = null, tokenSent = false } = {}) {
+    super(publicMessage)
+    this.name = 'ApiError'
+    this.status = status ?? null
+    this.validationErrors = validationErrors
+    this.tokenSent = Boolean(tokenSent)
+  }
+}
 
-  const raw = await response.text()
-  const data = raw ? (() => { try { return JSON.parse(raw) } catch { return raw } })() : null
+const parseBody = (text) => {
+  if (typeof text !== 'string') return null
+  const value = text.replace(/^\uFEFF/, '').trim()
+  if (!value) return null
+  try {
+    return JSON.parse(value)
+  } catch {
+    return value
+  }
+}
 
-  if (!response.ok) {
-    const message =
-      (data && typeof data === 'object' && (data.message || data.error)) ||
-      (typeof data === 'string' ? data : null) ||
-      `HTTP ${response.status}`
-    throw new Error(message)
+const normalizeMessage = (value) => {
+  if (typeof value !== 'string') return ''
+  if (/[\r\n]/.test(value)) return ''
+  const cleaned = value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim()
+  if (!cleaned || cleaned.length > MAX_MESSAGE_LENGTH) return ''
+  if (HTML_PATTERN.test(cleaned) || TECHNICAL_PATTERN.test(cleaned)) return ''
+  return cleaned
+}
+
+const safeKnownMessage = (payload) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+  return normalizeMessage(payload.message ?? payload.error) || null
+}
+
+const extractValidationErrors = (payload) => {
+  const errors = payload && typeof payload === 'object' ? payload.errors : null
+  if (!errors || typeof errors !== 'object' || Array.isArray(errors)) return null
+
+  const out = {}
+  for (const [field, messages] of Object.entries(errors)) {
+    if (Object.keys(out).length >= MAX_VALIDATION_FIELDS) break
+
+    const key = String(field).replace(/[^A-Za-z0-9_.[\]-]/g, '')
+    if (!key || Object.prototype.hasOwnProperty.call(out, key)) continue
+
+    const list = Array.isArray(messages) ? messages : [messages]
+    const joined = list.map(normalizeMessage).filter(Boolean).join(' ')
+    if (!joined || joined.length > MAX_MESSAGE_LENGTH) continue
+
+    out[key] = joined
   }
 
-  return data
+  return Object.keys(out).length ? out : null
+}
+
+const messageFor = ({ status, payload, authToken, fromUpload }) => {
+  switch (status) {
+    case 401:
+      return authToken
+        ? 'Tu sesión ha caducado. Vuelve a iniciar sesión.'
+        : 'No se pudo completar la solicitud (código 401).'
+    case 403:
+      return 'No tienes permisos para realizar esta acción.'
+    case 404:
+      return 'No se encontró el recurso solicitado.'
+    case 422:
+      return safeKnownMessage(payload) || 'Revisa los datos introducidos.'
+    default:
+      if (!status) return 'No se pudo conectar con el servidor.'
+      if (status >= 500) return 'No se pudo completar la operación. Inténtalo de nuevo más tarde.'
+      if (status >= 400) {
+        return safeKnownMessage(payload) || `No se pudo completar la solicitud (código ${status}).`
+      }
+      if (fromUpload) return 'La respuesta del servidor no es JSON válido.'
+      return `HTTP ${status}`
+  }
+}
+
+const buildApiError = ({ status, text, authToken = null, fromUpload = false }) => {
+  const payload = parseBody(text)
+  const safeStatus = status || null
+
+  if (safeStatus === 401 && authToken) notifyUnauthorized(authToken)
+
+  return new ApiError({
+    status: safeStatus,
+    publicMessage: messageFor({ status: safeStatus, payload, authToken, fromUpload }),
+    validationErrors: safeStatus === 422 ? extractValidationErrors(payload) : null,
+    tokenSent: Boolean(authToken),
+  })
+}
+
+export const apiFetch = async (endpoint, options = {}) => {
+  const authToken = options.auth === false ? null : getToken()
+  let response = null
+  let text = ''
+
+  try {
+    response = await fetch(`${API_URL}${endpoint}`, {
+      method: options.method || 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        ...options.headers
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined
+    })
+    text = await response.text()
+  } catch {
+    throw new ApiError({
+      status: response?.status ?? null,
+      publicMessage: 'No se pudo conectar con el servidor.'
+    })
+  }
+
+  if (!response.ok) {
+    throw buildApiError({ status: response.status, text, authToken })
+  }
+
+  return parseBody(text)
 }
 
 /**
@@ -68,18 +172,18 @@ export function unwrapWorkoutResponse(body) {
 
 /**
  * Multipart upload with progress (XMLHttpRequest). Do not set Content-Type; the browser sets the boundary.
- * @param {{ endpoint: string, method?: string, formData: FormData, onProgress?: (pct: number) => void }} opts
+ * @param {{ endpoint: string, method?: string, formData: FormData, onProgress?: (pct: number) => void, auth?: boolean }} opts
  */
-export const apiUploadForm = ({ endpoint, method = 'POST', formData, onProgress }) => {
-  const token = localStorage.getItem('token')
+export const apiUploadForm = ({ endpoint, method = 'POST', formData, onProgress, auth }) => {
+  const authToken = auth === false ? null : getToken()
   const url = `${API_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open(method, url, true)
-    xhr.responseType = 'json'
+    xhr.responseType = 'text'
     xhr.setRequestHeader('Accept', 'application/json')
-    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    if (authToken) xhr.setRequestHeader('Authorization', `Bearer ${authToken}`)
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && typeof onProgress === 'function') {
@@ -89,48 +193,35 @@ export const apiUploadForm = ({ endpoint, method = 'POST', formData, onProgress 
     }
 
     xhr.onload = () => {
-      let data = null
-      if (xhr.responseType === 'json') {
-        data = xhr.response
-        if (data === null && xhr.status >= 200 && xhr.status < 300) {
-          const raw = (xhr.responseText ?? '').replace(/^\uFEFF/, '').trim()
-          if (raw) {
-            try {
-              data = JSON.parse(raw)
-            } catch {
-              reject(new Error('La respuesta del servidor no es JSON válido.'))
-              return
-            }
-          }
-        }
-      } else {
-        const raw = (xhr.responseText ?? '').replace(/^\uFEFF/, '').trim()
-        if (raw) {
-          try {
-            data = JSON.parse(raw)
-          } catch {
-            if (xhr.status >= 200 && xhr.status < 300) {
-              reject(new Error('La respuesta del servidor no es JSON válido.'))
-              return
-            }
-            data = raw
-          }
-        }
-      }
+      const text = xhr.responseText ?? ''
+      const ok = xhr.status >= 200 && xhr.status < 300
 
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(data)
+      if (!ok) {
+        reject(buildApiError({ status: xhr.status, text, authToken, fromUpload: true }))
         return
       }
 
-      const message =
-        (data && typeof data === 'object' && (data.message || data.error)) ||
-        (typeof data === 'string' ? data : null) ||
-        `HTTP ${xhr.status}`
-      reject(new Error(message))
+      const data = parseBody(text)
+      if (data === null) {
+        resolve(null)
+        return
+      }
+      if (typeof data === 'string') {
+        reject(new ApiError({
+          status: xhr.status,
+          publicMessage: 'La respuesta del servidor no es JSON válido.',
+          tokenSent: Boolean(authToken),
+        }))
+        return
+      }
+
+      resolve(data)
     }
 
-    xhr.onerror = () => reject(new Error('Error de red al subir el archivo.'))
+    xhr.onerror = () => reject(new ApiError({
+      status: null,
+      publicMessage: 'Error de red al subir el archivo.'
+    }))
     xhr.send(formData)
   })
 }

@@ -156,7 +156,7 @@ const tvVars = computed(() => {
 onMounted(async () => {
   attachFullscreenSync()
   syncFullscreenState()
-  const raw = await apiFetch(`/workouts/${route.params.id}/display`)
+  const raw = await apiFetch(`/workouts/${route.params.id}/display`, { auth: false })
   workout.value = unwrapWorkoutResponse(raw) ?? raw
 })
 

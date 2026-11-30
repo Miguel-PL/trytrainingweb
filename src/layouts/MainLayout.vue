@@ -2,13 +2,14 @@
 import { ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useRoute } from 'vue-router'
+import { clearToken } from '../services/session'
 
 const router = useRouter()
 const route = useRoute()
 const sidebarOpen = ref(false)
 
 const logout = () => {
-  localStorage.removeItem('token')
+  clearToken()
   router.push('/')
 }
 
