@@ -87,11 +87,11 @@ const messageFor = ({ status, payload, authToken, fromUpload }) => {
   }
 }
 
-const buildApiError = ({ status, text, authToken = null, fromUpload = false }) => {
+const buildApiError = ({ status, text, authToken = null, fromUpload = false, notify = true }) => {
   const payload = parseBody(text)
   const safeStatus = status || null
 
-  if (safeStatus === 401 && authToken) notifyUnauthorized(authToken)
+  if (safeStatus === 401 && authToken && notify) notifyUnauthorized(authToken)
 
   return new ApiError({
     status: safeStatus,
@@ -126,7 +126,7 @@ export const apiFetch = async (endpoint, options = {}) => {
   }
 
   if (!response.ok) {
-    throw buildApiError({ status: response.status, text, authToken })
+    throw buildApiError({ status: response.status, text, authToken, notify: options.notify !== false })
   }
 
   return parseBody(text)
