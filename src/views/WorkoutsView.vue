@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiFetch } from '../services/api'
 import { useRoute, useRouter } from 'vue-router'
 import UiToast from '../components/ui/UiToast.vue'
@@ -19,18 +19,60 @@ const currentPage = ref(1)
 const lastPage = ref(1)
 const loadingInitial = ref(true)
 
-const fetchWorkouts = async (page = 1) => {
-  let url = `/workouts?page=${page}`
+let latestRequestId = 0
+let searchTimer = null
 
-  if (search.value) {
-    url += `&name=${search.value}`
+const buildWorkoutsUrl = (page = 1) => {
+  const params = new URLSearchParams()
+  params.set('page', String(page))
+
+  const name = search.value.trim()
+  if (name) params.set('name', name)
+
+  return `/workouts?${params.toString()}`
+}
+
+const fetchWorkouts = async (page = 1) => {
+  const requestId = ++latestRequestId
+
+  try {
+    const response = await apiFetch(buildWorkoutsUrl(page))
+    if (requestId !== latestRequestId) return { ok: false, stale: true, requestId }
+
+    workouts.value = Array.isArray(response?.data) ? response.data : []
+    currentPage.value = Number(response?.current_page ?? page) || 1
+    lastPage.value = Math.max(1, Number(response?.last_page ?? 1) || 1)
+    return { ok: true, stale: false, requestId }
+  } catch (e) {
+    if (requestId !== latestRequestId) return { ok: false, stale: true, requestId }
+
+    if (e?.status !== 401) {
+      showToast('error', 'Error', e?.message || 'No se pudieron cargar las sesiones.')
+    }
+
+    return { ok: false, stale: false, requestId, error: e }
+  }
+}
+
+const loadWorkoutsPage = async (page = 1) => {
+  const safePage = Math.max(1, page)
+  const result = await fetchWorkouts(safePage)
+
+  if (
+    result.ok &&
+    result.requestId === latestRequestId &&
+    workouts.value.length === 0 &&
+    safePage > 1
+  ) {
+    return fetchWorkouts(safePage - 1)
   }
 
-  const response = await apiFetch(url)
+  return result
+}
 
-  workouts.value = response.data
-  currentPage.value = response.current_page
-  lastPage.value = response.last_page
+const goToPage = (page) => {
+  clearTimeout(searchTimer)
+  void fetchWorkouts(page)
 }
 
 const deleteWorkout = async (id) => {
@@ -46,19 +88,33 @@ const performDeleteWorkout = async () => {
   if (!confirmDelete.value.id) return
   confirmDelete.value.loading = true
   try {
-    await apiFetch(`/workouts/${confirmDelete.value.id}`, { method: 'DELETE' })
+    const deletingId = confirmDelete.value.id
+    const wasLastItemOnPage = workouts.value.length === 1
+    const targetPage = wasLastItemOnPage && currentPage.value > 1 ? currentPage.value - 1 : currentPage.value
+
+    await apiFetch(`/workouts/${deletingId}`, { method: 'DELETE' })
     confirmDelete.value.open = false
     showToast('success', 'Eliminado', 'Sesión borrada con éxito.')
-    fetchWorkouts(currentPage.value)
+    await loadWorkoutsPage(targetPage)
   } catch (e) {
-    showToast('error', 'Error', e?.message || 'No se pudo borrar la sesión.')
+    if (e?.status !== 401) {
+      showToast('error', 'Error', e?.message || 'No se pudo borrar la sesión.')
+    }
   } finally {
     confirmDelete.value.loading = false
   }
 }
 
 watch(search, () => {
-  fetchWorkouts(1)
+  ++latestRequestId
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    void fetchWorkouts(1)
+  }, 300)
+})
+
+onBeforeUnmount(() => {
+  clearTimeout(searchTimer)
 })
 
 onMounted(async () => {
@@ -70,8 +126,6 @@ onMounted(async () => {
     if (t === 'saved') showToast('success', 'Guardado', 'Sesión guardada con éxito.')
     if (t === 'updated') showToast('success', 'Actualizado', 'Sesión actualizada con éxito.')
     if (t === 'deleted') showToast('success', 'Eliminado', 'Sesión borrada con éxito.')
-  } catch (e) {
-    showToast('error', 'Error', e?.message || 'No se pudieron cargar las sesiones.')
   } finally {
     loadingInitial.value = false
   }
@@ -249,7 +303,7 @@ onMounted(async () => {
         <div class="flex items-center justify-end gap-2">
           <button
             type="button"
-            @click="fetchWorkouts(currentPage - 1)"
+            @click="goToPage(currentPage - 1)"
             :disabled="currentPage === 1"
             class="inline-flex h-9 items-center justify-center rounded-md border border-white/10 bg-white/5 px-4 text-sm text-white/70 transition disabled:opacity-40 hover:bg-white/8"
           >
@@ -258,7 +312,7 @@ onMounted(async () => {
 
           <button
             type="button"
-            @click="fetchWorkouts(currentPage + 1)"
+            @click="goToPage(currentPage + 1)"
             :disabled="currentPage === lastPage"
             class="inline-flex h-9 items-center justify-center rounded-md border border-lime-300/20 bg-lime-400 px-4 text-sm font-semibold text-black shadow-[0_20px_45px_-30px_rgba(163,230,53,0.75)] transition disabled:opacity-40 hover:bg-lime-300"
           >

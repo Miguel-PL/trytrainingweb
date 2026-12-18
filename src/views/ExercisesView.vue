@@ -1,8 +1,7 @@
 <script setup>
-import { ref, onMounted, computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiFetch } from '../services/api'
 import { useRoute, useRouter } from 'vue-router'
-import { watch } from 'vue'
 import UiToast from '../components/ui/UiToast.vue'
 import UiConfirmModal from '../components/ui/UiConfirmModal.vue'
 import UiSpinner from '../components/ui/UiSpinner.vue'
@@ -28,31 +27,78 @@ const confirmDelete = ref({
 const currentPage = ref(1)
 const lastPage = ref(1)
 
+const search = ref('')
+const selectedCategory = ref('')
+
+let latestRequestId = 0
+let searchTimer = null
+
+const buildExercisesUrl = (page = 1) => {
+  const params = new URLSearchParams()
+  params.set('page', String(page))
+
+  const name = search.value.trim()
+  if (name) params.set('name', name)
+
+  if (selectedCategory.value === '__none__') {
+    params.set('category_id', '__none__')
+  } else if (selectedCategory.value) {
+    params.set('category_id', String(selectedCategory.value))
+  }
+
+  return `/exercises?${params.toString()}`
+}
+
 const fetchExercises = async (page = 1) => {
-  let url = `/exercises?page=${page}`
+  const requestId = ++latestRequestId
 
-  if (search.value) {
-    url += `&name=${search.value}`
+  try {
+    const response = await apiFetch(buildExercisesUrl(page))
+    if (requestId !== latestRequestId) return { ok: false, stale: true, requestId }
+
+    // Laravel paginator: { data: [...], meta: { current_page, last_page, total, ... }, links }
+    const meta = response?.meta
+    const items = Array.isArray(response?.data)
+      ? response.data
+      : Array.isArray(response)
+        ? response
+        : []
+
+    exercises.value = items
+    currentPage.value = Number(meta?.current_page ?? response?.current_page ?? page) || 1
+    lastPage.value = Math.max(1, Number(meta?.last_page ?? response?.last_page ?? 1) || 1)
+    totalExercises.value = meta?.total ?? response?.total ?? items.length
+    return { ok: true, stale: false, requestId }
+  } catch (e) {
+    if (requestId !== latestRequestId) return { ok: false, stale: true, requestId }
+
+    if (e?.status !== 401) {
+      showToast('error', 'Error', e?.message || 'No se pudieron cargar los ejercicios.')
+    }
+
+    return { ok: false, stale: false, requestId, error: e }
+  }
+}
+
+const loadExercisesPage = async (page = 1) => {
+  const safePage = Math.max(1, page)
+  const result = await fetchExercises(safePage)
+
+  if (
+    result.ok &&
+    result.requestId === latestRequestId &&
+    exercises.value.length === 0 &&
+    safePage > 1
+  ) {
+    return fetchExercises(safePage - 1)
   }
 
-  if (selectedCategory.value && selectedCategory.value !== '__none__') {
-    url += `&category_id=${selectedCategory.value}`
-  }
+  return result
+}
 
-  const response = await apiFetch(url)
-
-  // Laravel paginator: { data: [...], meta: { current_page, last_page, total, ... }, links }
-  const meta = response?.meta
-  const items = Array.isArray(response?.data)
-    ? response.data
-    : Array.isArray(response)
-      ? response
-      : []
-
-  exercises.value = items
-  currentPage.value = meta?.current_page ?? response?.current_page ?? 1
-  lastPage.value = meta?.last_page ?? response?.last_page ?? 1
-  totalExercises.value = meta?.total ?? response?.total ?? null
+const goToPage = (page) => {
+  clearTimeout(searchTimer)
+  void fetchExercises(page)
 }
 
 const requestDeleteExercise = (ex) => {
@@ -68,37 +114,25 @@ const performDeleteExercise = async () => {
   if (!confirmDelete.value.id) return
   confirmDelete.value.loading = true
   try {
-    await apiFetch(`/exercises/${confirmDelete.value.id}`, { method: 'DELETE' })
-    exercises.value = (exercises.value || []).filter(e => e.id !== confirmDelete.value.id)
+    const deletingId = confirmDelete.value.id
+    const wasLastItemOnPage = exercises.value.length === 1
+    const targetPage = wasLastItemOnPage && currentPage.value > 1 ? currentPage.value - 1 : currentPage.value
+
+    await apiFetch(`/exercises/${deletingId}`, { method: 'DELETE' })
     confirmDelete.value.open = false
     showToast('success', 'Eliminado', 'Ejercicio borrado con éxito.')
+    await loadExercisesPage(targetPage)
   } catch (e) {
-    showToast('error', 'Error', e?.message || 'No se pudo borrar el ejercicio.')
+    if (e?.status !== 401) {
+      showToast('error', 'Error', e?.message || 'No se pudo borrar el ejercicio.')
+    }
   } finally {
     confirmDelete.value.loading = false
   }
 }
 
-const search = ref('')
-const selectedCategory = ref('')
-
-const filteredExercises = computed(() => {
-  const selected = selectedCategory.value
-
-  if (!selected) return exercises.value || []
-
-  // Special value to filter exercises with no categories assigned
-  if (selected === '__none__') {
-    return (exercises.value || []).filter(ex => !(ex?.categories?.length > 0))
-  }
-
-  return (exercises.value || []).filter(ex =>
-    (ex?.categories || []).some(c => String(c.id) === String(selected))
-  )
-})
-
 const sortedExercises = computed(() => {
-  return [...filteredExercises.value].sort((a, b) =>
+  return [...(exercises.value || [])].sort((a, b) =>
     (a?.name || '').localeCompare((b?.name || ''), 'es', { sensitivity: 'base' })
   )
 })
@@ -126,12 +160,24 @@ const videoStatusBadgeClass = (ex) => {
 }
 
 const displayedTotal = computed(() => {
-  if (selectedCategory.value === '__none__') return filteredExercises.value.length
   return totalExercises.value ?? exercises.value.length
 })
 
-watch([search, selectedCategory], () => {
-  fetchExercises(1)
+watch(search, () => {
+  ++latestRequestId
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    void fetchExercises(1)
+  }, 300)
+})
+
+watch(selectedCategory, () => {
+  clearTimeout(searchTimer)
+  void fetchExercises(1)
+})
+
+onBeforeUnmount(() => {
+  clearTimeout(searchTimer)
 })
 
 onMounted(async () => {
@@ -145,7 +191,9 @@ onMounted(async () => {
     if (t === 'updated') showToast('success', 'Actualizado', 'Ejercicio actualizado con éxito.')
     if (t === 'deleted') showToast('success', 'Eliminado', 'Ejercicio borrado con éxito.')
   } catch (e) {
-    showToast('error', 'Error', e?.message || 'No se pudieron cargar los ejercicios.')
+    if (e?.status !== 401) {
+      showToast('error', 'Error', e?.message || 'No se pudieron cargar los ejercicios.')
+    }
   } finally {
     loadingInitial.value = false
   }
@@ -340,7 +388,7 @@ onMounted(async () => {
       <!-- Paginación -->
       <div class="flex items-center justify-center gap-3 border-t border-white/10 px-6 py-4 text-sm text-white/70">
         <button
-          @click="fetchExercises(currentPage - 1)"
+          @click="goToPage(currentPage - 1)"
           :disabled="currentPage === 1"
           class="inline-flex h-9 w-9 items-center justify-center rounded-md border border-white/10 bg-white/5 text-white/80 transition disabled:opacity-40 hover:bg-white/8"
           aria-label="Anterior"
@@ -351,7 +399,7 @@ onMounted(async () => {
         <span> Página {{ currentPage }} de {{ lastPage }} </span>
 
         <button
-          @click="fetchExercises(currentPage + 1)"
+          @click="goToPage(currentPage + 1)"
           :disabled="currentPage === lastPage"
           class="inline-flex h-9 w-9 items-center justify-center rounded-md border border-white/10 bg-white/5 text-white/80 transition disabled:opacity-40 hover:bg-white/8"
           aria-label="Siguiente"
